@@ -1,205 +1,124 @@
 """
 main.py
 -------
-CP Tracker orchestrator. One invocation = one tracking cycle:
+One run of CP Tracker:
 
-  1. Init DB + logging; open an execution_logs row.
-  2. Fetch new accepted problems from LeetCode, Codeforces and AtCoder.
-     Each platform is isolated: if one API is down, the other two still run
-     (the run is marked 'partial' instead of 'success').
-  3. Record new problems in SQLite (UNIQUE constraint = hard dedupe).
-  4. Read the sheet's last COUNT value and existing links, then append only
-     genuinely new rows with COUNT continuing from the sheet's last value.
-  5. Mark synced rows in SQLite and close the execution log.
+  1. Ask each configured judge for accepted problems. They are independent: if
+     one is down, the others are still logged and the next run catches up.
+  2. Add what is new to the log (store.py).
+  3. Append it to the Google Sheet, if one is configured.
+  4. If anything changed, write solved.csv, state.json and the stats cards.
 
-Sheet write model is strictly append-only — existing rows are never touched.
+The workflow then commits the output folder. Nothing changed means no commit.
 
-Exit codes: 0 on success/partial (so the scheduled workflow still commits the
-updated DB), 1 only on total failure (all platforms failed or the DB/sheet
-layer is broken).
+Exit code 1 means a person has to look: every judge failed, the Google Sheet
+refused the rows, or the settings are unusable. One judge being down is normal
+and stays green.
 """
 
+import collections
 import logging
+import os
 import sys
-from datetime import datetime, timezone
-from logging.handlers import RotatingFileHandler
 
+import card
 import config
-import database
-
-
-def setup_logging():
-    fmt = logging.Formatter(
-        "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    root = logging.getLogger()
-    root.setLevel(getattr(logging, config.LOG_LEVEL.upper(), logging.INFO))
-
-    console = logging.StreamHandler(sys.stdout)
-    console.setFormatter(fmt)
-    root.addHandler(console)
-
-    file_handler = RotatingFileHandler(
-        config.LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8"
-    )
-    file_handler.setFormatter(fmt)
-    root.addHandler(file_handler)
-
+from sheets import google_sheets
+from store import Store
+from trackers import atcoder, codeforces, leetcode
 
 logger = logging.getLogger("cp-tracker.main")
 
-
-def format_sheet_date(iso_utc):
-    """ISO UTC timestamp -> DD/MM/YY as used in the sheet (e.g. 14/07/26)."""
-    dt = datetime.strptime(iso_utc, "%Y-%m-%dT%H:%M:%SZ").replace(
-        tzinfo=timezone.utc
-    )
-    return dt.strftime("%d/%m/%y")
+FETCHERS = {
+    "LeetCode": leetcode.fetch,
+    "Codeforces": codeforces.fetch,
+    "AtCoder": atcoder.fetch,
+}
 
 
-def collect_new_problems():
-    """Run all three platform trackers, isolating failures per platform.
-
-    Returns (new_problem_dicts, failed_platform_names)."""
-    from trackers import leetcode, codeforces, atcoder
-
-    platforms = [
-        ("LeetCode", leetcode.fetch_new_solves),
-        ("Codeforces", codeforces.fetch_new_solves),
-        ("AtCoder", atcoder.fetch_new_solves),
-    ]
-
-    new_problems = []
-    failures = []
-    for name, fetcher in platforms:
+def fetch_all(handles, store):
+    """Returns (new rows, {platform: error})."""
+    new, failed = [], {}
+    for platform, handle in handles.items():
+        store.claim(platform, handle)
         try:
-            new_problems.extend(fetcher())
+            solves, profile = FETCHERS[platform](handle, store)
         except Exception as exc:
-            logger.error("%s tracker failed: %s", name, exc, exc_info=True)
-            failures.append(name)
-    return new_problems, failures
-
-
-def persist_new_problems(problems):
-    """Insert into SQLite; the UNIQUE constraint silently drops anything that
-    slipped past the earlier checks. Returns count actually inserted."""
-    inserted = 0
-    for p in problems:
-        if database.record_submission(
-            platform=p["platform"],
-            problem_key=p["problem_key"],
-            submission_id=p["submission_id"],
-            title=p["title"],
-            link=p["link"],
-            difficulty=p["difficulty"],
-            topics=p["topics"],
-            solved_at_utc=p["solved_at_utc"],
-        ):
-            inserted += 1
-            logger.info("NEW  [%s] %s (%s)",
-                        p["platform"], p["title"], p["difficulty"])
-    return inserted
-
-
-def sync_to_sheet():
-    """Append all unsynced DB rows to the sheet, continuing COUNT from the
-    sheet's own last value. Returns number of rows appended."""
-    pending = database.get_unsynced_submissions()
-    if not pending:
-        logger.info("Nothing to sync to the sheet")
-        return 0
-
-    from sheets.google_sheets import SheetClient
-    client = SheetClient()
-
-    last_count = client.get_last_count()
-    existing_links = client.get_existing_links()
-    logger.info("Sheet state: last COUNT = %d, %d existing links",
-                last_count, len(existing_links))
-
-    rows, row_meta = [], []
-    next_count = last_count
-    for sub in pending:
-        link_norm = sub["link"].strip().rstrip("/")
-        if link_norm in existing_links:
-            # Already in the sheet (e.g. pre-tracker historical entry).
-            # Mark synced without appending — never duplicate a row.
-            logger.info("Skipping already-present row: %s", sub["title"])
-            database.mark_synced(sub["id"], None)
+            logger.error("%s failed, the next run will retry: %s", platform, exc)
+            failed[platform] = str(exc)
             continue
+        new += store.add(solves)
+        store.set_profile(platform, profile)
+    return sorted(new, key=lambda r: r["solved_at"]), failed
 
-        next_count += 1
-        rows.append([
-            format_sheet_date(sub["solved_at_utc"]),  # DATE
-            sub["title"],                              # PROGRAM TITLE
-            sub["link"],                               # LINK
-            sub["difficulty"],                         # DIFFICULTY
-            sub["platform"],                           # PLATFORM
-            sub["topics"],                             # TOPIC
-            next_count,                                # COUNT (continues)
-        ])
-        row_meta.append((sub["id"], next_count))
 
-    if not rows:
-        return 0
+def sync_sheet(new, store):
+    """Rows leave the queue only after Google confirmed them. Returns an error or None."""
+    if not google_sheets.configured():
+        return None
+    store.queue_for_sheet(new)
+    pending = store.sheet_pending()
+    if not pending:
+        return None
+    try:
+        google_sheets.SheetClient().sync(pending)
+    except Exception as exc:
+        logger.error("Google Sheet failed, %d rows stay queued: %s", len(pending), exc)
+        store.changed = True  # remember the queue
+        return str(exc)
+    store.sheet_done()
+    return None
 
-    appended = client.append_rows(rows)
 
-    # Only mark rows synced after the API confirms the append, so a failed
-    # append is retried on the next run instead of being lost.
-    for row_id, count_value in row_meta:
-        database.mark_synced(row_id, count_value)
+def commit_message(new):
+    if not new:
+        return "Update CP stats"
+    per_platform = collections.Counter(r["platform"] for r in new)
+    detail = ", ".join(f"{p} {n}" for p, n in per_platform.items())
+    return f"Log {len(new)} solved problem{'s' if len(new) != 1 else ''} ({detail})"
 
-    return appended
+
+def report(new, failed, sheet_error):
+    """The page GitHub shows for the run, and the commit message for the workflow."""
+    lines = [f"### {commit_message(new) if new else 'No new solves'}", ""]
+    if new:
+        lines += ["| Date | Problem | Difficulty | Platform |", "|---|---|---|---|"]
+        lines += ["| {date} | [{t}]({link}) | {difficulty} | {platform} |".format(
+                      t=r["title"].replace("|", "\\|"), **r) for r in reversed(new[-50:])]
+        if len(new) > 50:
+            lines.append(f"\n…and {len(new) - 50} older ones, all in `solved.csv`.")
+    lines += [f"\n> **{platform} failed:** {error}" for platform, error in failed.items()]
+    if sheet_error:
+        lines.append(f"\n> **Google Sheet failed:** {sheet_error}")
+
+    for variable, text in (("GITHUB_STEP_SUMMARY", "\n".join(lines) + "\n"),
+                           ("GITHUB_OUTPUT", f"message={commit_message(new)}\nnew={len(new)}\n")):
+        if os.getenv(variable):
+            with open(os.environ[variable], "a", encoding="utf-8") as f:
+                f.write(text)
 
 
 def main():
-    setup_logging()
-    database.init_db()
+    logging.basicConfig(stream=sys.stdout, level=config.LOG_LEVEL.upper(),
+                        format="%(levelname)-7s %(message)s")
+    handles = {p: h for p, h in config.HANDLES.items() if h}
+    if not handles:
+        logger.error("No account set. Give at least one of leetcode, codeforces, atcoder.")
+        return 1
 
-    log_id = database.start_execution_log()
-    logger.info("=" * 60)
-    logger.info("CP Tracker run started (execution log #%d)", log_id)
+    store = Store(config.OUTPUT_DIR, config.timezone())
+    new, failed = fetch_all(handles, store)
+    sheet_error = sync_sheet(new, store)
 
-    status = "success"
-    details = []
-    new_count = 0
-    appended = 0
+    if store.changed and len(failed) < len(handles):
+        store.save()
+        for theme in card.THEMES:
+            (config.OUTPUT_DIR / f"card-{theme}.svg").write_text(
+                card.render(store, handles, theme), encoding="utf-8")
 
-    try:
-        problems, failures = collect_new_problems()
-        new_count = persist_new_problems(problems)
-
-        if failures:
-            status = "partial"
-            details.append(f"Platform failures: {', '.join(failures)}")
-            if len(failures) == 3:
-                status = "failed"
-
-        try:
-            appended = sync_to_sheet()
-        except Exception as exc:
-            # New solves are safely stored in SQLite and will sync next run.
-            logger.error("Sheet sync failed: %s", exc, exc_info=True)
-            status = "partial" if status == "success" else status
-            details.append(f"Sheet sync error: {exc}")
-
-    except Exception as exc:  # truly unexpected
-        status = "failed"
-        details.append(f"Fatal: {exc}")
-        logger.critical("Fatal error: %s", exc, exc_info=True)
-
-    database.finish_execution_log(
-        log_id, status, new_count, appended, "; ".join(details)
-    )
-    logger.info(
-        "Run finished: status=%s new_problems=%d rows_appended=%d",
-        status, new_count, appended,
-    )
-    logger.info("=" * 60)
-
-    return 0 if status in ("success", "partial") else 1
+    report(new, failed, sheet_error)
+    logger.info("%s", commit_message(new) if new else "No new solves")
+    return 1 if sheet_error or len(failed) == len(handles) else 0
 
 
 if __name__ == "__main__":

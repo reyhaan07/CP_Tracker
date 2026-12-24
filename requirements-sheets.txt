@@ -1,0 +1,3 @@
+# Only installed when a Google Sheet is configured
+google-api-python-client>=2.100
+google-auth>=2.23

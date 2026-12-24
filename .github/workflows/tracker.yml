@@ -1,47 +1,31 @@
+# My own tracker, running on the code in this repository.
+# To track YOUR accounts, copy the workflow from the README into your own repo.
 name: CP Tracker
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "17 */3 * * *" # GitHub often starts scheduled runs late
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 concurrency:
   group: cp-tracker
-  cancel-in-progress: false
 
 jobs:
   track:
+    if: github.repository == 'reyhaan07/CP_Tracker' # a fork has no business logging my solves
     runs-on: ubuntu-latest
     timeout-minutes: 10
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: ./
         with:
-          python-version: "3.12"
-          cache: "pip"
-
-      - name: Install dependencies
-        run: pip install -r requirements.txt
-
-      - name: Run tracker
-        env:
-          LEETCODE_USERNAME: ${{ secrets.LEETCODE_USERNAME }}
-          CODEFORCES_HANDLE: ${{ secrets.CODEFORCES_HANDLE }}
-          ATCODER_USERNAME: ${{ secrets.ATCODER_USERNAME }}
-          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
-          GOOGLE_SHEET_NAME: ${{ secrets.GOOGLE_SHEET_NAME }}
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-        run: python main.py
-
-      - name: Upload run logs as artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tracker-logs-${{ github.run_id }}
-          path: logs/
-          retention-days: 14
-          if-no-files-found: ignore
+          leetcode: ${{ secrets.LEETCODE_USERNAME }}
+          codeforces: ${{ secrets.CODEFORCES_HANDLE }}
+          atcoder: ${{ secrets.ATCODER_USERNAME }}
+          timezone: Asia/Kolkata
+          google-sheet-id: ${{ secrets.GOOGLE_SHEET_ID }}
+          google-sheet-tab: ${{ secrets.GOOGLE_SHEET_NAME }}
+          google-service-account: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}

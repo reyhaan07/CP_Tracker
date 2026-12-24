@@ -1,0 +1,92 @@
+name: CP Tracker
+description: Log every problem you solve on LeetCode, Codeforces and AtCoder, and draw a stats card for your profile. No server needed.
+author: Reyhaan S
+branding:
+  icon: check-square
+  color: blue
+
+inputs:
+  leetcode:
+    description: LeetCode username. Leave out any site you do not use.
+    default: ""
+  codeforces:
+    description: Codeforces handle.
+    default: ""
+  atcoder:
+    description: AtCoder username.
+    default: ""
+  timezone:
+    description: Decides which day a solve counts for, for example Asia/Kolkata.
+    default: UTC
+  show-ratings:
+    description: Set to "true" to show your contest ratings on the card.
+    default: "false"
+  output:
+    description: Folder in your repository for the log and the cards.
+    default: cp-tracker
+  commit:
+    description: Set to "false" to write the files without committing them.
+    default: "true"
+  google-sheet-id:
+    description: Optional. ID of a Google Sheet that should get every new row too.
+    default: ""
+  google-sheet-tab:
+    description: Name of the tab in that sheet.
+    default: Sheet1
+  google-service-account:
+    description: Service account key (JSON, or the same JSON in base64). Pass it from a secret.
+    default: ""
+
+outputs:
+  new:
+    description: Number of problems this run added to the log.
+    value: ${{ steps.track.outputs.new }}
+
+runs:
+  using: composite
+  steps:
+    # A private virtual environment, so nothing changes for the rest of your job.
+    - name: Install
+      shell: bash
+      env:
+        SHEET: ${{ inputs.google-sheet-id }}
+      run: |
+        python3 -m venv "$RUNNER_TEMP/cp-tracker-venv"
+        "$RUNNER_TEMP/cp-tracker-venv/bin/pip" install --quiet --disable-pip-version-check \
+          -r "$GITHUB_ACTION_PATH/requirements.txt" \
+          ${SHEET:+-r "$GITHUB_ACTION_PATH/requirements-sheets.txt"}
+
+    - name: Track
+      id: track
+      shell: bash
+      env:
+        LEETCODE_USERNAME: ${{ inputs.leetcode }}
+        CODEFORCES_HANDLE: ${{ inputs.codeforces }}
+        ATCODER_USERNAME: ${{ inputs.atcoder }}
+        TIMEZONE: ${{ inputs.timezone }}
+        SHOW_RATINGS: ${{ inputs.show-ratings }}
+        OUTPUT_DIR: ${{ inputs.output }}
+        GOOGLE_SHEET_ID: ${{ inputs.google-sheet-id }}
+        GOOGLE_SHEET_NAME: ${{ inputs.google-sheet-tab }}
+        GOOGLE_SERVICE_ACCOUNT_JSON: ${{ inputs.google-service-account }}
+        PYTHONDONTWRITEBYTECODE: "1"
+      run: |
+        "$RUNNER_TEMP/cp-tracker-venv/bin/python" "$GITHUB_ACTION_PATH/main.py" \
+          || echo "failed=true" >> "$GITHUB_OUTPUT"
+
+    # Runs even after a failure: solves that were logged must not get lost
+    # because, say, the Google Sheet was unreachable.
+    - name: Commit
+      if: inputs.commit == 'true'
+      shell: bash
+      env:
+        FOLDER: ${{ inputs.output }}
+        MESSAGE: ${{ steps.track.outputs.message }}
+      run: bash "$GITHUB_ACTION_PATH/commit.sh"
+
+    - name: Result
+      if: steps.track.outputs.failed == 'true'
+      shell: bash
+      run: |
+        echo "::error title=CP Tracker::This run needs a look. The reason is in the Track step."
+        exit 1
