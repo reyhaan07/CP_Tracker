@@ -1,34 +1,28 @@
 """
 trackers/leetcode.py
 --------------------
-LeetCode tracker.
+LeetCode has no official API. Its website runs on a GraphQL endpoint that is
+publicly readable for profile data; three queries are used:
 
-API approach (LeetCode has no official public REST API):
-  LeetCode's own website is powered by a GraphQL endpoint at
-  https://leetcode.com/graphql which is publicly readable for profile data.
-  We use two well-known queries:
+  recentAcSubmissionList   the latest ACCEPTED submissions. LeetCode returns
+                           at most 20, whatever limit is asked for, so this
+                           log can only start with your last 20 solves and
+                           then grows from there.
+  matchedUser              lifetime solved counts per difficulty, contest
+                           rating and submissions per day, for the stats card.
+  question                 difficulty and topic tags of one problem.
 
-    1. recentAcSubmissionList(username, limit)
-         -> the user's most recent ACCEPTED submissions:
-            id, title, titleSlug, timestamp
-       This only returns accepted submissions, which is exactly what we want.
-
-    2. question(titleSlug)
-         -> per-problem metadata: difficulty + topicTags.
-
-  Caveat: this endpoint is unofficial, so the module is written defensively —
-  any schema change or block results in a logged per-platform failure, never
-  a crash of the whole run, and the next successful run picks everything up
-  again because deduplication is keyed on the problem slug.
-
-Deduplication key: the problem's titleSlug (stable, unique per problem).
+A problem's titleSlug is its key: stable, and unique per problem, so solving
+the same problem twice never makes a second row.
 """
 
+import json
 import logging
-from datetime import datetime, timezone
+from datetime import timezone
 
 import config
-from trackers import post_json, get_json
+from store import day_of
+from trackers import optional, post_json
 
 logger = logging.getLogger("cp-tracker.leetcode")
 
@@ -45,8 +39,18 @@ query recentAcSubmissions($username: String!, $limit: Int!) {
 }
 """
 
-QUESTION_DETAIL_QUERY = """
-query questionDetail($titleSlug: String!) {
+PROFILE_QUERY = """
+query profile($username: String!) {
+  matchedUser(username: $username) {
+    submitStatsGlobal { acSubmissionNum { difficulty count } }
+    userCalendar { submissionCalendar }
+  }
+  userContestRanking(username: $username) { rating }
+}
+"""
+
+QUESTION_QUERY = """
+query question($titleSlug: String!) {
   question(titleSlug: $titleSlug) {
     difficulty
     topicTags { name }
@@ -61,76 +65,72 @@ _HEADERS = {
 }
 
 
-def _graphql(query, variables):
-    data = post_json(
-        GRAPHQL_URL,
-        json={"query": query, "variables": variables},
-        headers=_HEADERS,
-    )
-    if "errors" in data:
-        raise RuntimeError(f"LeetCode GraphQL error: {data['errors']}")
+def _graphql(query, **variables):
+    data = post_json(GRAPHQL_URL, json={"query": query, "variables": variables},
+                     headers=_HEADERS)
+    if data.get("errors"):
+        raise RuntimeError("LeetCode: " + "; ".join(
+            str(e.get("message", e)) for e in data["errors"]))
     return data.get("data") or {}
 
 
-def _fetch_question_meta(title_slug):
-    """Difficulty + topics for one problem. Failure here should not lose the
-    submission, so callers get 'Unknown'/'' fallbacks on error."""
-    try:
-        q = _graphql(QUESTION_DETAIL_QUERY, {"titleSlug": title_slug}).get("question") or {}
-        difficulty = q.get("difficulty") or "Unknown"
-        topics = ", ".join(t["name"] for t in (q.get("topicTags") or []))
-        return difficulty, topics
-    except Exception as exc:
-        logger.warning("Could not fetch metadata for %s: %s", title_slug, exc)
-        return "Unknown", ""
+def _question(slug):
+    """Losing the metadata must not lose the solve, hence the fallbacks."""
+    q = optional(f"details of {slug}",
+                 lambda: _graphql(QUESTION_QUERY, titleSlug=slug).get("question")) or {}
+    return (q.get("difficulty") or "Unknown",
+            ", ".join(t["name"] for t in q.get("topicTags") or []))
 
 
-def fetch_new_solves():
-    """Return a list of newly solved LeetCode problems (dicts ready for the
-    database layer). Never raises for per-item issues; raises only if the
-    recent-submissions call itself is irrecoverable so main.py can mark the
-    platform as failed for this run.
-    """
-    username = config.LEETCODE_USERNAME
-    logger.info("Fetching recent accepted submissions for LeetCode user %s", username)
+def _profile(username, store):
+    data = _graphql(PROFILE_QUERY, username=username)
+    user = data.get("matchedUser") or {}
 
-    data = _graphql(
-        RECENT_AC_QUERY,
-        {"username": username, "limit": config.LEETCODE_FETCH_LIMIT},
-    )
-    submissions = data.get("recentAcSubmissionList") or []
-    logger.info("LeetCode returned %d recent accepted submissions", len(submissions))
+    # A JSON object inside a string: {"<midnight UTC>": submissions}. It covers
+    # the past year, so the heatmap is complete from the first run on.
+    calendar = json.loads((user.get("userCalendar") or {}).get("submissionCalendar") or "{}")
+    store.merge_activity("LeetCode", {day_of(e, timezone.utc): n for e, n in calendar.items()})
 
-    import database
+    counts = {c["difficulty"]: c["count"]
+              for c in (user.get("submitStatsGlobal") or {}).get("acSubmissionNum") or []}
+    rating = (data.get("userContestRanking") or {}).get("rating")
+    return {
+        "solved": counts.get("All"),
+        "easy": counts.get("Easy"),
+        "medium": counts.get("Medium"),
+        "hard": counts.get("Hard"),
+        "rating": round(rating) if rating and config.SHOW_RATINGS else None,
+    }
 
-    results = []
-    seen_slugs = set()  # multiple ACs of the same problem within one batch
 
-    # Oldest first so chronological COUNT ordering is preserved.
-    for sub in sorted(submissions, key=lambda s: int(s.get("timestamp", 0))):
-        slug = sub.get("titleSlug")
-        if not slug or slug in seen_slugs:
+def fetch(username, store):
+    data = _graphql(RECENT_AC_QUERY, username=username, limit=20)
+    recent = data.get("recentAcSubmissionList") or []
+    known = store.known("LeetCode")
+
+    solves, seen = [], set()
+    # Oldest first: if a problem was accepted twice, the first time is the solve.
+    for sub in sorted(recent, key=lambda s: int(s["timestamp"])):
+        slug = sub["titleSlug"]
+        if slug in seen or slug in known:
             continue
-        seen_slugs.add(slug)
-
-        if database.is_problem_recorded("LeetCode", slug):
-            continue
-
-        difficulty, topics = _fetch_question_meta(slug)
-        solved_at = datetime.fromtimestamp(
-            int(sub.get("timestamp", 0)), tz=timezone.utc
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        results.append({
+        seen.add(slug)
+        difficulty, topics = _question(slug)
+        solves.append({
             "platform": "LeetCode",
-            "problem_key": slug,
-            "submission_id": sub.get("id", ""),
-            "title": sub.get("title", slug),
+            "key": slug,
+            "title": sub.get("title") or slug,
             "link": f"https://leetcode.com/problems/{slug}/",
             "difficulty": difficulty,
             "topics": topics,
-            "solved_at_utc": solved_at,
+            "epoch": int(sub["timestamp"]),
         })
 
-    logger.info("LeetCode: %d new problems detected", len(results))
-    return results
+    if recent:
+        profile = optional("LeetCode profile totals", lambda: _profile(username, store), {})
+    else:
+        # The query above answers a misspelled name with an empty list. Only
+        # this one says "That user does not exist.", so here it may not fail.
+        profile = _profile(username, store)
+    logger.info("LeetCode: %d recent solves, %d new", len(recent), len(solves))
+    return solves, profile

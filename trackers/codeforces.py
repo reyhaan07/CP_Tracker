@@ -1,109 +1,93 @@
 """
 trackers/codeforces.py
 ----------------------
-Codeforces tracker.
+Codeforces has an official, documented API that needs no key for public data
+(https://codeforces.com/apiHelp):
 
-API approach:
-  Codeforces has an OFFICIAL, documented, keyless (for public data) REST API:
-    https://codeforces.com/apiHelp
+  user.status   submissions with full problem metadata and verdict
+  user.info     rating, for the stats card
 
-  We use:
-    user.status?handle=<handle>&from=1&count=N
-      -> the user's most recent submissions with full problem metadata
-         (contestId, index, name, rating, tags) and verdict.
+The first run reads the whole submission history. Later runs read the latest
+200 submissions, which also brings the rating of recent contest problems:
+Codeforces publishes it only some days after the contest.
 
-  Only verdict == "OK" submissions are considered. The problem `rating`
-  drives the difficulty mapping (<=1200 Easy, 1201-1800 Medium, 1801+ Hard);
-  unrated problems (very fresh contest problems, some gym problems) map to
-  "Unknown" and can be fixed up manually in the sheet if desired.
-
-Deduplication key: "<contestId>-<index>" (e.g. "1850-A"), which uniquely
-identifies a Codeforces problem. Re-submitting an already-solved problem
-therefore never produces a second row.
+"<contestId>-<index>" (e.g. "1850-A") is a problem's key.
 """
 
 import logging
-from datetime import datetime, timezone
+
+import requests
 
 import config
-from trackers import get_json
+from trackers import get_json, optional
 
 logger = logging.getLogger("cp-tracker.codeforces")
 
-API_URL = "https://codeforces.com/api/user.status"
+API = "https://codeforces.com/api/"
+RECENT = 200
 
 
-def _problem_link(problem):
-    contest_id = problem.get("contestId")
-    index = problem.get("index", "")
+def _call(method, **params):
+    try:
+        data = get_json(API + method, params=params)
+    except requests.HTTPError as exc:
+        # Codeforces explains a bad request in the body, e.g.
+        # {"status": "FAILED", "comment": "handle: User with handle x not found"}
+        try:
+            comment = exc.response.json().get("comment")
+        except Exception:
+            comment = None
+        raise RuntimeError(f"Codeforces: {comment or exc}") from exc
+    if data.get("status") != "OK":
+        raise RuntimeError(f"Codeforces: {data.get('comment') or data}")
+    return data["result"]
+
+
+def _link(contest_id, index):
     if contest_id is None:
-        # Problemset entries without contest ids are rare; fall back to the
-        # problemset search page for the name.
         return "https://codeforces.com/problemset"
-    # Gym contests have ids >= 100000 and live under /gym/.
-    if contest_id >= 100000:
+    if contest_id >= 100000:  # gym contests live under /gym/
         return f"https://codeforces.com/gym/{contest_id}/problem/{index}"
     return f"https://codeforces.com/problemset/problem/{contest_id}/{index}"
 
 
-def fetch_new_solves():
-    """Return newly accepted Codeforces problems as dicts for the DB layer."""
-    handle = config.CODEFORCES_HANDLE
-    logger.info("Fetching recent submissions for Codeforces handle %s", handle)
+def _profile(handle):
+    user = _call("user.info", handles=handle)[0]
+    return {"rating": user.get("rating")}  # absent until the first rated contest
 
-    data = get_json(
-        API_URL,
-        params={"handle": handle, "from": 1,
-                "count": config.CODEFORCES_FETCH_COUNT},
-    )
-    if data.get("status") != "OK":
-        raise RuntimeError(
-            f"Codeforces API returned status={data.get('status')} "
-            f"comment={data.get('comment')}"
-        )
 
-    submissions = data.get("result") or []
-    logger.info("Codeforces returned %d recent submissions", len(submissions))
+def fetch(handle, store):
+    first_run = not store.known("Codeforces")
+    params = {"handle": handle, "from": 1}
+    if not first_run:
+        params["count"] = RECENT
+    submissions = _call("user.status", **params)
+    store.add_activity("Codeforces", [s["creationTimeSeconds"] for s in submissions])
 
-    import database
-
-    results = []
-    seen_keys = set()
-
-    # Oldest first for chronological COUNT ordering.
-    for sub in sorted(submissions, key=lambda s: s.get("creationTimeSeconds", 0)):
+    solves = {}
+    for sub in sorted(submissions, key=lambda s: s["creationTimeSeconds"]):
         if sub.get("verdict") != "OK":
             continue
-
-        problem = sub.get("problem") or {}
-        contest_id = problem.get("contestId", "NA")
-        index = problem.get("index", "")
-        problem_key = f"{contest_id}-{index}"
-
-        if problem_key in seen_keys:
-            continue
-        seen_keys.add(problem_key)
-
-        if database.is_problem_recorded("Codeforces", problem_key):
-            continue
-
-        rating = problem.get("rating")  # may be absent for unrated problems
-        difficulty = config.codeforces_difficulty(rating)
-        topics = ", ".join(problem.get("tags") or [])
-        solved_at = datetime.fromtimestamp(
-            sub.get("creationTimeSeconds", 0), tz=timezone.utc
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        results.append({
+        problem = sub["problem"]
+        contest_id, index = problem.get("contestId"), problem.get("index", "")
+        key = f"{contest_id if contest_id is not None else 'NA'}-{index}"
+        if key in solves:
+            continue  # the first accepted submission is the solve
+        rating = problem.get("rating")
+        solves[key] = {
             "platform": "Codeforces",
-            "problem_key": problem_key,
-            "submission_id": sub.get("id", ""),
-            "title": problem.get("name", problem_key),
-            "link": _problem_link(problem),
-            "difficulty": difficulty,
-            "topics": topics,
-            "solved_at_utc": solved_at,
-        })
+            "key": key,
+            "title": problem.get("name") or key,
+            "link": _link(contest_id, index),
+            "difficulty": config.codeforces_difficulty(rating),
+            "rating": rating,
+            "topics": ", ".join(problem.get("tags") or []),
+            "epoch": sub["creationTimeSeconds"],
+        }
 
-    logger.info("Codeforces: %d new problems detected", len(results))
-    return results
+    profile = {}
+    if config.SHOW_RATINGS:
+        profile = optional("Codeforces rating", lambda: _profile(handle), {})
+    logger.info("Codeforces: read %d submissions, %d solved problems among them",
+                len(submissions), len(solves))
+    return list(solves.values()), profile

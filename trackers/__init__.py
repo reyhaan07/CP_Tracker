@@ -1,9 +1,17 @@
 """
 trackers package
 ----------------
-Shared HTTP plumbing used by all three platform trackers: a requests session
-with a browser-like User-Agent, plus GET/POST helpers implementing bounded
-exponential-backoff retries so transient API hiccups never crash a run.
+One module per judge. Each has a `fetch(handle, store)` that returns
+(solves, profile):
+
+  solves    accepted problems as dicts ready for store.add(); returning a
+            problem the log already has is harmless
+  profile   small facts for the stats card (rating, totals), may be empty
+
+and reports submissions per day to the store for the heatmap.
+
+This file holds the HTTP plumbing they share: one session, and a bounded
+exponential backoff so a hiccup on a judge's side never costs a run.
 """
 
 import logging
@@ -19,7 +27,7 @@ _session = requests.Session()
 _session.headers.update({
     "User-Agent": (
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 cp-tracker/1.0"
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 cp-tracker/2.0"
     ),
     "Accept": "application/json",
 })
@@ -29,42 +37,28 @@ _RETRYABLE = {429, 500, 502, 503, 504}
 
 
 def request_with_retry(method, url, **kwargs):
-    """Perform an HTTP request with exponential backoff.
-
-    Retries on connection errors, timeouts and retryable status codes.
-    Raises the final exception (or HTTPError) if all attempts fail, so the
-    caller can degrade gracefully per-platform.
-    """
+    """HTTP request that retries timeouts, dropped connections and the
+    statuses above. A hard error such as 404 is raised at once: it will not
+    heal by asking again."""
     kwargs.setdefault("timeout", config.REQUEST_TIMEOUT)
-    last_exc = None
 
     for attempt in range(1, config.MAX_RETRIES + 1):
         try:
             resp = _session.request(method, url, **kwargs)
-            if resp.status_code in _RETRYABLE:
-                raise requests.HTTPError(
-                    f"HTTP {resp.status_code} from {url}", response=resp
-                )
             resp.raise_for_status()
             return resp
         except (requests.ConnectionError, requests.Timeout,
                 requests.HTTPError) as exc:
-            last_exc = exc
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            # Don't retry hard client errors like 404 -- they won't heal.
+            status = getattr(exc.response, "status_code", None)
             if status is not None and status not in _RETRYABLE:
                 raise
-            if attempt < config.MAX_RETRIES:
-                delay = config.RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
-                logger.warning(
-                    "Request to %s failed (attempt %d/%d): %s -- retrying in %.1fs",
-                    url, attempt, config.MAX_RETRIES, exc, delay,
-                )
-                time.sleep(delay)
-
-    logger.error("Request to %s failed after %d attempts: %s",
-                 url, config.MAX_RETRIES, last_exc)
-    raise last_exc
+            if attempt == config.MAX_RETRIES:
+                logger.error("Giving up on %s after %d attempts: %s", url, attempt, exc)
+                raise
+            delay = config.RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+            logger.warning("%s failed (attempt %d/%d): %s. Retrying in %.0fs",
+                           url, attempt, config.MAX_RETRIES, exc, delay)
+            time.sleep(delay)
 
 
 def get_json(url, **kwargs):
@@ -73,3 +67,12 @@ def get_json(url, **kwargs):
 
 def post_json(url, **kwargs):
     return request_with_retry("POST", url, **kwargs).json()
+
+
+def optional(label, fn, default=None):
+    """Run a fetch that only decorates the card. If it fails, the log still works."""
+    try:
+        return fn()
+    except Exception as exc:
+        logger.warning("Skipping %s: %s", label, exc)
+        return default

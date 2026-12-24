@@ -1,91 +1,88 @@
 """
 config.py
 ---------
-Central configuration module for CP Tracker.
+Settings, read once from environment variables. The GitHub Action fills them
+from its `with:` inputs; for a local run they come from the shell or `.env`.
 
-All configuration is sourced from environment variables so the exact same
-code runs locally (via a .env file) and inside GitHub Actions (via repo
-secrets injected as env vars). Nothing here is hard-coded except sane
-defaults and the difficulty-mapping tables, which are part of the product
-specification rather than "secrets".
+An input or secret that was never set reaches the program as an EMPTY STRING,
+not as a missing variable, so `os.getenv(name, default)` would never use its
+default there. `_env` treats "" as "not set".
 """
 
 import os
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
-# Load a local .env file when running outside GitHub Actions (no-op if
-# python-dotenv is not installed or the file doesn't exist).
 try:
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
-    pass
+    pass  # optional, only useful for local runs
+
+
+def _env(name, default=""):
+    return (os.getenv(name) or "").strip() or default
+
 
 # --------------------------------------------------------------------------
-# Base paths
+# Accounts: any one of them is enough, a blank platform is skipped
 # --------------------------------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
-STORAGE_DIR = BASE_DIR / "storage"
-LOGS_DIR = BASE_DIR / "logs"
-STORAGE_DIR.mkdir(exist_ok=True)
-LOGS_DIR.mkdir(exist_ok=True)
-
-DB_PATH = os.getenv("DB_PATH", str(STORAGE_DIR / "tracker.db"))
-LOG_FILE = LOGS_DIR / "tracker.log"
+HANDLES = {
+    "LeetCode": _env("LEETCODE_USERNAME"),
+    "Codeforces": _env("CODEFORCES_HANDLE"),
+    "AtCoder": _env("ATCODER_USERNAME"),
+}
 
 # --------------------------------------------------------------------------
-# Platform usernames/handles
+# Output
 # --------------------------------------------------------------------------
-LEETCODE_USERNAME = os.getenv("LEETCODE_USERNAME", "Reyhaan-S")
-CODEFORCES_HANDLE = os.getenv("CODEFORCES_HANDLE", "Reyhaan")
-ATCODER_USERNAME = os.getenv("ATCODER_USERNAME", "Reyhaan")
+# Relative to the working directory, which in the Action is YOUR repository.
+OUTPUT_DIR = Path(_env("OUTPUT_DIR", "cp-tracker"))
+
+# Decides which calendar day a solve belongs to (e.g. Asia/Kolkata).
+TIMEZONE = _env("TIMEZONE", "UTC")
+
+# Contest ratings on the card. Off unless asked for: not everybody wants a
+# first-month rating on their profile.
+SHOW_RATINGS = _env("SHOW_RATINGS").lower() == "true"
+
+
+def timezone():
+    try:
+        return ZoneInfo(TIMEZONE)
+    except Exception:
+        raise SystemExit(
+            f"Unknown timezone {TIMEZONE!r}. Use a name like Asia/Kolkata, "
+            "Europe/Berlin or America/New_York."
+        )
+
 
 # --------------------------------------------------------------------------
-# Google Sheets
+# Google Sheet (optional)
 # --------------------------------------------------------------------------
-# The service account JSON can be supplied in two ways:
-#   1. GOOGLE_SERVICE_ACCOUNT_JSON  -> raw JSON string (or base64-encoded)
-#   2. GOOGLE_APPLICATION_CREDENTIALS -> path to a JSON key file on disk
-GOOGLE_SERVICE_ACCOUNT_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
-GOOGLE_APPLICATION_CREDENTIALS = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
-
-# The user's existing tracking spreadsheet. The tracker NEVER creates a new
-# sheet, never clears anything, and never rewrites existing rows -- it only
-# ever appends below the current data.
-GOOGLE_SHEET_ID = os.getenv(
-    "GOOGLE_SHEET_ID", "1VKV9kIzNWpXArqZXlg6xTK3OgvFiqumf9UCqlna2iJA"
-)
-GOOGLE_SHEET_NAME = os.getenv("GOOGLE_SHEET_NAME", "Sheet1")
-
-SHEET_HEADERS = [
-    "DATE",
-    "PROGRAM TITLE",
-    "LINK",
-    "DIFFICULTY",
-    "PLATFORM",
-    "TOPIC",
-    "COUNT",
-]
+# The service account key is either the raw JSON or the same JSON in base64,
+# which survives being pasted into a one-line secret.
+GOOGLE_SHEET_ID = _env("GOOGLE_SHEET_ID")
+GOOGLE_SHEET_NAME = _env("GOOGLE_SHEET_NAME", "Sheet1")
+GOOGLE_SERVICE_ACCOUNT_JSON = _env("GOOGLE_SERVICE_ACCOUNT_JSON")
+GOOGLE_APPLICATION_CREDENTIALS = _env("GOOGLE_APPLICATION_CREDENTIALS")
 
 # --------------------------------------------------------------------------
-# Networking / retry behaviour
+# Networking
 # --------------------------------------------------------------------------
-REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "20"))
-MAX_RETRIES = int(os.getenv("MAX_RETRIES", "4"))
-RETRY_BACKOFF_BASE = float(os.getenv("RETRY_BACKOFF_BASE", "2"))  # seconds
+REQUEST_TIMEOUT = int(_env("REQUEST_TIMEOUT", "30"))
+MAX_RETRIES = int(_env("MAX_RETRIES", "4"))
+RETRY_BACKOFF_BASE = float(_env("RETRY_BACKOFF_BASE", "2"))  # seconds
 
-# How many recent submissions to look at per platform per run. Since the
-# workflow runs every 15 minutes this only needs to comfortably exceed the
-# number of problems solved in the busiest 15-minute window, but a larger
-# safety margin is used in case a run is missed/delayed.
-LEETCODE_FETCH_LIMIT = int(os.getenv("LEETCODE_FETCH_LIMIT", "40"))
-CODEFORCES_FETCH_COUNT = int(os.getenv("CODEFORCES_FETCH_COUNT", "50"))
+LOG_LEVEL = _env("LOG_LEVEL", "INFO")
+
 
 # --------------------------------------------------------------------------
-# Difficulty mapping
+# Difficulty: one Easy/Medium/Hard scale for three sites
 # --------------------------------------------------------------------------
+# LeetCode labels its problems itself. Codeforces and AtCoder publish a number,
+# which is kept in the log's `rating` column next to the label.
 def codeforces_difficulty(rating):
-    """Map a Codeforces problem rating to Easy/Medium/Hard."""
     if rating is None:
         return "Unknown"
     if rating <= 1200:
@@ -96,7 +93,6 @@ def codeforces_difficulty(rating):
 
 
 def atcoder_difficulty(rating):
-    """Map an AtCoder Problems 'difficulty' value to Easy/Medium/Hard."""
     if rating is None:
         return "Unknown"
     if rating <= 800:
@@ -104,9 +100,3 @@ def atcoder_difficulty(rating):
     if rating <= 1600:
         return "Medium"
     return "Hard"
-
-
-# LeetCode already labels difficulty as Easy/Medium/Hard natively, so no
-# mapping function is required for it.
-
-LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
